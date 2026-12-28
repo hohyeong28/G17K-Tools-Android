@@ -15,34 +15,22 @@ Kotlin 소스는 [app/src/main/java/com/mw/update4g17k](app/src/main/java/com/mw
 
 | 파일 | 역할 |
 |---|---|
-| `MainActivity.kt` | 메인 화면, 권한 요청, 기능별 실행 및 진행 상태 표시 |
-| `UpdaterBleService.kt`, `BleReconnect.kt` | BLE 연결과 자동 재연결, AGPS 요청 처리 |
-| `WatchQrActivity.kt`, `WatchQr.kt` | QR 코드에서 MAC 주소를 읽고 일치하는 FITMADE-Y 검색 |
-| `WatchFiles.kt` | BLE 파일 전송과 워치 응답 처리 |
-| `FirmwareOta.kt`, `OtaCheck.kt` | UI와 펌웨어 순차 전송, 재부팅 후 설치 버전 확인 |
-| `BntReader.kt`, `DbCatalog.kt`, `DbTransfer.kt` | 릴리즈 비교, 변경된 골프장 DB 선별 및 전송 |
-| `ClubDirectory.kt`, `ClubDialog.kt` | 국가·지역·골프장명 검색 |
-| `FaceEditor.kt`, `GolfFace.kt`, `FaceHistory.kt` | 사진 편집, 워치페이스 생성, 저장 및 재전송 |
-| `MusicTransfer.kt`, `WatchMusic.kt` | MP3 전송과 워치 음악 관리 |
-| `WatchNotificationRelay.kt`, `WatchSettingsUi.kt` | 알림 전달, SOS·연락처·세계시계 설정 |
-| `WeatherSync.kt`, `KmaClient.kt` | 날씨 조회 및 워치 동기화 |
-
-## 빌드 준비
-
-1. Android Studio에서 저장소 루트를 엽니다.
-2. 아래 라이브러리를 별도로 준비해 `app/libs/`에 넣습니다. **저장소에는 외부 SDK 바이너리가 포함되어 있지 않습니다.**
-3. Gradle 동기화 후 Windows에서 `.\gradlew.bat :app:assembleDebug`를 실행합니다.
-
-| 구분 | 필요한 파일 |
-|---|---|
-| BLE·DFU | `AndroidBaseBle.aar`, `AndroidSmaBle.aar`, `AndroidDfuLib.aar` |
-| 이미지 변환·SiFli | `BmpConvert_V1.6.0_10604-release.aar`, `ezip-release_2.4.1.aar`, `SifliDFU-release.1.1.24_bindact.aar` |
-| QR 인식 | `core-3.5.3.jar`, `zxing-android-embedded-4.3.0.aar` |
+| `MainActivity.kt` | 메인 화면과 권한 요청을 관리합니다. 사용자가 기능을 선택하면 워치 연결 상태를 확인하고 작업 진행률과 결과를 표시합니다. |
+| `WatchQrActivity.kt`, `WatchQr.kt` | 카메라로 읽은 QR 코드에서 MAC 주소를 추출합니다. BLE 검색 결과에서 주소가 일치하는 FITMADE-Y를 찾아 연결 대상으로 넘깁니다. |
+| `UpdaterBleService.kt`, `BleReconnect.kt` | 백그라운드에서 BLE 연결을 유지하고 연결이 끊기면 저장된 기기에 재연결합니다. 워치의 AGPS 요청에 따라 스마트폰의 마지막 위치와 위성 보조 데이터를 전송합니다. |
+| `WatchFiles.kt` | BLE SDK의 파일 송수신 요청과 응답을 연결합니다. 배터리 잔량과 버전을 조회하고 전송 진행률과 오류를 호출한 기능에 전달합니다. |
+| `FirmwareVersion.kt`, `FirmwareOta.kt`, `OtaCheck.kt` | 펌웨어 파일명 끝의 세 자리 숫자를 워치 버전과 비교합니다. 새 버전이 있으면 UI 파일이 있는 경우 UI부터 전송하고, 펌웨어 설치 후 워치가 재연결되면 버전을 다시 확인합니다. |
+| `BntReader.kt`, `DbCatalog.kt`, `DbTransfer.kt` | 워치의 `active.dat`와 스마트폰의 `latest.json`에서 릴리즈를 확인합니다. 카탈로그를 비교해 신규·변경 파일을 선별하고 전송 직전에 검증한 뒤 워치에 보냅니다. |
+| `ClubDirectory.kt`, `ClubDialog.kt` | 골프장 ID 앞자리로 국가와 지역을 구분합니다. 국가·지역 필터와 골프장명 검색을 함께 적용하고 결과를 이름순으로 표시합니다. |
+| `FaceEditor.kt`, `GolfFace.kt` | 사진을 확대·이동해 워치 화면에 맞게 자릅니다. 시간 위치와 색상, 날짜·요일, 걸음 수 표시 설정을 반영해 전송용 워치페이스를 만듭니다. |
+| `FaceHistory.kt`, `FaceHistoryDialog.kt` | 전송에 성공한 워치페이스를 스마트폰에 저장합니다. 워치에 등록된 항목을 표시하고 저장한 디자인의 재전송과 삭제를 지원합니다. |
+| `MusicTransfer.kt`, `WatchMusic.kt` | 선택한 MP3 파일을 워치로 전송합니다. 워치에 저장된 곡 목록을 조회하고 사용자가 선택한 곡을 삭제합니다. |
+| `WatchNotificationListenerService.kt`, `WatchNotificationRelay.kt` | 스마트폰의 알림 등록과 해제 이벤트를 받아 사용자 설정에 따라 워치로 전달합니다. |
+| `WatchSettingsUi.kt`, `WatchSettings.kt` | SOS 번호, 즐겨찾기 연락처, 세계시계 설정 화면을 제공합니다. 워치에 설정을 요청하고 응답을 받아 화면에 반영합니다. |
+| `WeatherSync.kt`, `KmaClient.kt`, `KmaForecast.kt` | 기상청에서 관측값과 예보를 조회해 워치에 표시할 날씨 정보로 변환합니다. 워치 요청이나 예약된 갱신 시점에 맞춰 동기화합니다. |
 
 ## 워치 연결과 데이터
 
-- BLE SCAN 또는 QR로 워치를 연결합니다.
 - 스마트폰의 `Download/BnTDB/SERVER/`에 골프장 DB와 `latest.json`을 둡니다.
 - `Download/BnTDB/FIRMWARE/`에 펌웨어를 두고, UI 변경 시 UI 파일을 함께 둡니다. 워치 배터리가 50%를 초과해야 업데이트할 수 있습니다.
 - 날씨 기능은 `Download/BnTDB/WEATHER/weather.txt`에서 사용자 인증키를 읽습니다.
-- 공개 소스에는 AGNSS 소켓 인증값이 없습니다. 앱 내부 저장소의 `files/agnss.properties`에서 `user`와 `pwd`를 읽습니다. 설정이 없으면 SDK가 제공하는 다운로드 URL을 사용하며 URL도 없으면 해당 요청은 실패합니다. 기존 소켓 통신은 평문이므로 운영 환경에서는 전송 보안을 먼저 검토하세요.
