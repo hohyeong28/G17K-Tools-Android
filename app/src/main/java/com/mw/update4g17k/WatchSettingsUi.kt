@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.net.Uri
 import android.provider.ContactsContract.CommonDataKinds.Phone
-import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -27,10 +26,14 @@ internal class WatchSettingsUi(
 
     private var menu: AlertDialog? = null
     private var progress: AlertDialog? = null
-    private var sosEditor: AlertDialog? = null
+    private var sosEditor: SosEditor? = null
+    private var preview: Thread? = null
+    private var pendingEditor = false
+    private var summaryVersion = 0
+    private var lastSos: SosSetting? = null
+    private var pickedCaller: Pair<String, String>? = null
     private var picked: ((String, String) -> Unit)? = null
     private var permission: ((Boolean) -> Unit)? = null
-    private var onWatchSos: ((SosSetting) -> Unit)? = null
     private val sosStatus = TextView(activity)
     private val cityStatus = TextView(activity)
     private val contactsStatus = TextView(activity)
@@ -47,12 +50,50 @@ internal class WatchSettingsUi(
         if (alive) Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
     }
 
-    private fun updateSosStatus(value: SosSetting) {
-        sosStatus.text = when {
-            value.number.isEmpty() -> "등록된 번호 없음"
-            else -> "•••• " + value.number.takeLast(4) + if (value.enabled) "   ·   사용 중" else "   ·   꺼짐"
+    fun sameWatch() = alive && SettingsBridge.forWatch(address) === bridge
+
+    fun lookupCaller(number: String, result: (String?) -> Unit) {
+        val context = activity.applicationContext
+        thread(name = "sos-caller-id") {
+            val name = SosCallerId.lookup(context, number)
+            activity.runOnUiThread { if (sameWatch()) result(name) }
         }
     }
+
+    private fun updateSosStatus(value: SosSetting?) {
+        val token = ++summaryVersion
+        lastSos = value
+        if (pickedCaller?.first != value?.number) pickedCaller = null
+        if (value == null) {
+            sosStatus.text = "확인 필요  ·  눌러서 다시 조회"
+            return
+        }
+        sosStatus.text = value.summary(pickedCaller?.second)
+        if (value.number.isNotEmpty() && value.name.isNullOrBlank() && pickedCaller == null) {
+            lookupCaller(value.number) { name ->
+                if (token == summaryVersion && name != null) sosStatus.text = value.summary(name)
+            }
+        }
+    }
+
+    // One read per menu opening. Never poll, write, or take a second file
+    // session while another settings action is waiting for the initial reply.
+    private fun loadSummary() {
+        val token = ++summaryVersion
+        preview = thread(name = "sos-summary") {
+            val value = runCatching { bridge.execute(false) { it.readSos() } }.getOrNull()
+            activity.runOnUiThread {
+                preview = null
+                if (!alive) return@runOnUiThread
+                if (token == summaryVersion) updateSosStatus(value?.takeIf { sameWatch() })
+                if (pendingEditor) {
+                    pendingEditor = false
+                    openContact()
+                }
+            }
+        }
+    }
+
     private fun updateCities(items: List<WatchCity>) {
         observedCities = items
         cityStatus.text = "등록된 도시 " + items.size + " / 5"
@@ -82,17 +123,22 @@ internal class WatchSettingsUi(
                 addView(detail)
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(TextView(activity).apply { text = "›"; textSize = 26f })
-            setOnClickListener { if (progress == null && connected()) action() }
+            setOnClickListener {
+                if (progress == null && connected()) {
+                    pendingEditor = false
+                    action()
+                }
+            }
         }
     }
 
     fun show() {
-        sosStatus.text = "긴급 전화번호 1개  ·  사용 설정"
+        sosStatus.text = "워치에서 연락처를 확인하는 중…"
         cityStatus.text = "도시 추가 및 순서 변경  ·  최대 5개"
         updateContacts()
         val content = column().apply {
             addView(row("SOS 긴급 연락", sosStatus) {
-                run("SOS 설정을 불러오는 중", { it.readSos() }) { editSos(it) }
+                if (preview != null) pendingEditor = true else openContact()
             })
             addView(row("세계시계", cityStatus) { WorldClocks(this@WatchSettingsUi).show() })
             addView(row("자주 사용하는 연락처", contactsStatus) { FavoriteContacts(this@WatchSettingsUi).show() })
@@ -107,20 +153,25 @@ internal class WatchSettingsUi(
             .setNegativeButton("닫기", null)
             .setOnDismissListener { release() }.show()
         bridge.sosUpdate = { value ->
-            if (alive) {
-                updateSosStatus(value)
-                onWatchSos?.invoke(value)
+            if (sameWatch()) {
+                // Watch switch notifications have the original 20-byte layout.
+                updateSosStatus(lastSos.withSwitchUpdate(value))
+                sosEditor?.watchChanged(value)
             }
         }
         bridge.cityDeleted = { id ->
             if (alive) observedCities?.let { updateCities(it.filterNot { item -> item.id == id }) }
         }
+        loadSummary()
     }
 
     private fun release() {
         bridge.sosUpdate = null
         bridge.cityDeleted = null
-        onWatchSos = null
+        ++summaryVersion
+        pendingEditor = false
+        lastSos = null
+        pickedCaller = null
         picked = null
         permission = null
     }
@@ -139,7 +190,11 @@ internal class WatchSettingsUi(
         return false
     }
 
-    fun <T> run(message: String, work: (WatchSettingsIo) -> T, success: (T) -> Unit) {
+    fun <T> run(message: String, work: (WatchSettingsIo) -> T, success: (T) -> Unit) =
+        runSettings(message, work, null, success)
+
+    private fun <T> runSettings(message: String, work: (WatchSettingsIo) -> T,
+                                failure: ((Throwable) -> Unit)?, success: (T) -> Unit) {
         if (!alive || progress != null || !connected()) return
         val line = LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -148,13 +203,13 @@ internal class WatchSettingsUi(
             addView(TextView(activity).apply { text = message; setPadding(dp(16), 0, 0, 0) })
         }
         progress = AlertDialog.Builder(activity).setView(line).setCancelable(false).show()
+        val firstRead = preview
         thread(name = "watch-settings") {
-            var sos: SosSetting? = null
             var cities: List<WatchCity>? = null
             val result = runCatching {
+                firstRead?.join()
                 bridge.execute(true) { delegate ->
                     work(object : WatchSettingsIo by delegate {
-                        override fun readSos() = delegate.readSos().also { sos = it }
                         override fun readCities() = delegate.readCities().also { cities = it }
                     })
                 }
@@ -165,7 +220,6 @@ internal class WatchSettingsUi(
                 if (!alive) return@runOnUiThread
                 updateContacts()
                 if (SettingsBridge.forWatch(address) === bridge) {
-                    sos?.let(::updateSosStatus)
                     cities?.let(::updateCities)
                 }
                 result.fold(onSuccess = {
@@ -173,6 +227,10 @@ internal class WatchSettingsUi(
                     success(it)
                 }, onFailure = {
                     log("[워치 설정] " + message + " · 실패")
+                    if (failure != null) {
+                        failure(it)
+                        return@runOnUiThread
+                    }
                     val detail = when (it) {
                         is IllegalArgumentException, is IllegalStateException, is java.io.IOException ->
                             it.message?.takeIf { text -> text.any { ch -> ch in '가'..'힣' } }
@@ -228,81 +286,61 @@ internal class WatchSettingsUi(
         }
     }
 
+    private fun openContact() {
+        val loaded = lastSos
+        if (loaded != null) editSos(loaded)
+        else run("SOS 설정을 불러오는 중", { it.readSos() }) {
+            if (sameWatch()) {
+                updateSosStatus(it)
+                editSos(it)
+            }
+        }
+    }
+
     private fun editSos(initial: SosSetting) {
-        var original = initial
-        val enabled = Switch(activity).apply {
-            text = "SOS 사용"
-            textSize = 17f
-            isChecked = initial.enabled
-            minHeight = dp(52)
-        }
-        val number = EditText(activity).apply {
-            hint = "긴급 전화번호"
-            inputType = InputType.TYPE_CLASS_PHONE
-            setSingleLine()
-            setText(initial.number)
-            isSaveEnabled = false
-        }
-        val changes = TextView(activity).apply { visibility = View.GONE }
-        val pick = Button(activity).apply {
-            text = "연락처에서 선택"
-            setOnClickListener {
-                pickPhone { _, value ->
-                    if (sosEditor?.isShowing == true) number.setText(value)
-                }
+        if (!sameWatch()) return
+        val editor = SosEditor(this, initial, pickedCaller?.takeIf { it.first == initial.number }?.second)
+        sosEditor = editor
+        editor.show { if (sosEditor === editor) sosEditor = null }
+    }
+
+    fun saveContact(before: SosSetting, desired: SosSetting, phoneLabel: String?) {
+        var writeStarted = false
+        runSettings("SOS 설정을 저장하고 확인하는 중", { io ->
+            io.saveSos(before, desired) { writeStarted = true }
+        }, { error ->
+            val failure = error as? SosSaveFailure
+            // Keep the user's edits if another transfer prevented the write.
+            if (!writeStarted && failure == null && sameWatch()) {
+                val reason = (error as? IllegalStateException)?.message
+                    ?.takeIf { text -> text.any { it in '가'..'힣' } }
+                    ?: "연결 상태를 확인한 뒤 다시 시도하세요."
+                AlertDialog.Builder(activity).setTitle("SOS 저장을 시작하지 못했습니다")
+                    .setMessage(reason).setPositiveButton("확인", null).show()
+                return@runSettings
             }
-        }
-        val content = column().apply {
-            addView(enabled)
-            addView(number)
-            addView(pick)
-            addView(TextView(activity).apply {
-                text = "번호 1개를 등록할 수 있습니다. 저장만으로 전화를 걸지 않습니다. 실제 발신에는 워치의 블루투스 통화 연결이 필요합니다."
-                setPadding(0, dp(10), 0, dp(8))
-            })
-            addView(changes)
-        }
-        val dialog = AlertDialog.Builder(activity).setTitle("SOS 긴급 연락")
-            .setView(ScrollView(activity).apply { addView(content) })
-            .setPositiveButton("저장", null).setNegativeButton("취소", null)
-            .setNeutralButton("번호 삭제", null)
-            .setOnDismissListener { onWatchSos = null; sosEditor = null }.show()
-        sosEditor = dialog
-        val remove = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
-        remove.isEnabled = original.number.isNotEmpty()
-        onWatchSos = { updated ->
-            if (original.number == number.text.toString() && original.enabled == enabled.isChecked) {
-                original = updated
-                number.setText(updated.number)
-                enabled.isChecked = updated.enabled
-                remove.isEnabled = updated.number.isNotEmpty()
-                changes.text = "워치에서 변경된 설정을 반영했습니다."
-            } else {
-                changes.text = "워치에서 SOS 설정을 변경했습니다. 취소 후 다시 열어주세요."
+            sosEditor?.dismiss()
+            val actual = failure?.actual?.takeIf { sameWatch() }
+            updateSosStatus(actual)
+            val message = when {
+                actual == null && !writeStarted -> "연결이 변경되어 저장하지 않았습니다. 워치 설정을 다시 열어주세요."
+                actual == null -> "워치의 저장 상태를 확인하지 못했습니다. 전화번호와 SOS 사용 여부가 이미 변경되었을 수 있습니다.\n\n워치에서 발신 번호를 확인하고, 다시 연결한 뒤 SOS 설정을 열어주세요."
+                failure.attempted -> "요청한 내용과 워치의 설정이 다릅니다. 일부만 저장되었을 수 있습니다.\n\n워치에서 다시 확인한 내용\n" + actual.confirmedDetails()
+                else -> "워치의 설정이 변경되어 저장하지 않았습니다.\n\n현재 워치 설정\n" + actual.confirmedDetails()
             }
-            changes.visibility = View.VISIBLE
-        }
-        fun confirm(desired: SosSetting) {
-            val before = original
-            val delete = desired.number.isEmpty()
-            val action = if (delete) "번호 삭제" else "저장"
-            val msg = if (delete) "워치에서 긴급 전화번호를 삭제하고 SOS를 끌까요?"
-                else desired.number + "\n\n이 번호로 저장하고 SOS를 " + (if (desired.enabled) "켤까요?" else "끌까요?")
-            AlertDialog.Builder(activity).setTitle("SOS 긴급 연락").setMessage(msg)
-                .setPositiveButton(action) { _, _ ->
-                    run("SOS 설정을 저장하고 확인하는 중", { it.saveSos(before, desired) }) {
-                        dialog.dismiss()
-                        toast(if (delete) "긴급 전화번호를 삭제했습니다." else "워치의 SOS 설정을 확인했습니다.")
-                    }
-                }.setNegativeButton("취소", null).show()
-        }
-        remove.setOnClickListener { confirm(SosSetting("", false)) }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val value = runCatching { normalizeWatchPhone(number.text.toString(), 17) }.getOrElse {
-                number.error = it.message
-                return@setOnClickListener
+            AlertDialog.Builder(activity).setTitle("SOS 저장 확인").setMessage(message)
+                .setPositiveButton("확인", null).show()
+        }) {
+            sosEditor?.dismiss()
+            if (!sameWatch()) {
+                updateSosStatus(null)
+                toast("연결이 변경되었습니다. 워치에서 SOS 설정을 확인하세요.")
+                return@runSettings
             }
-            confirm(SosSetting(value, enabled.isChecked))
+            pickedCaller = phoneLabel?.takeIf { desired.number.isNotEmpty() && desired.name.isNullOrEmpty() }
+                ?.let { desired.number to it }
+            updateSosStatus(desired)
+            toast(if (desired.number.isEmpty()) "긴급 연락처를 삭제했습니다." else "워치의 SOS 설정을 확인했습니다.")
         }
     }
 }

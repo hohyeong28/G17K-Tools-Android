@@ -18,6 +18,7 @@ import kotlin.concurrent.thread
 internal class SettingsBridge(private val address: String, private val valid: () -> Boolean) : WatchSettingsIo {
     private val link = BleConnector.mBluetoothGatt
     private val replies = SettingsReplies()
+    private var legacySos = false
     private val main = Handler(Looper.getMainLooper())
 
     companion object {
@@ -60,6 +61,7 @@ internal class SettingsBridge(private val address: String, private val valid: ()
 
     private fun topic(key: BleKey) = when (key) {
         BleKey.SOS_SET -> SettingTopic.SOS
+        BleKey.APP_FILE -> SettingTopic.SOS_NAME
         BleKey.WORLD_CLOCK -> SettingTopic.CITIES
         BleKey.CONTACT -> SettingTopic.CONTACTS
         else -> null
@@ -97,7 +99,17 @@ internal class SettingsBridge(private val address: String, private val valid: ()
 
     fun removed(id: Int) = main.post { if (ready()) cityDeleted?.invoke(id) }
 
-    override fun readSos(): SosSetting {
+    fun sosNameProgress(ok: Boolean, code: Int, total: Int, done: Int) {
+        replies.offer(SettingEvent.NameAck(ok, code, total, done))
+    }
+
+    fun sosNameData(type: Int, size: Int, index: Int, data: ByteArray) {
+        if (type == SosNameRequest.TYPE && index == 0 && size == data.size && size in 11..61) {
+            replies.offer(SettingEvent.NameData(data.copyOf()))
+        }
+    }
+
+    private fun readNumber(): SosSetting {
         val response = replies.exchange(SettingTopic.SOS) {
             guard()
             BleConnector.sendData(BleKey.SOS_SET, BleKeyFlag.READ)
@@ -105,11 +117,36 @@ internal class SettingsBridge(private val address: String, private val valid: ()
         return (response as SettingEvent.Sos).value
     }
 
+    private fun exchangeName(setting: SosSetting, write: Boolean): SosSetting {
+        val request = SosNameRequest(setting, write)
+        val result = replies.exchange(SettingTopic.SOS_NAME, nameRequest = request) {
+            guard()
+            BleConnector.sendData(BleKey.APP_FILE, BleKeyFlag.UPDATE, request.packet)
+        }
+        return (result as SettingEvent.Sos).value
+    }
+
+    override fun readSos(): SosSetting {
+        val standard = readNumber()
+        if (legacySos) return standard
+        val contact = exchangeName(standard, write = false)
+        // Only an explicit NOT_SUPPORT reply enables number-only mode for this connection.
+        legacySos = contact.name == null
+        return contact
+    }
+
     override fun updateSos(setting: SosSetting) {
         guard()
         val payload = BleSOSSettings(if (setting.enabled) 1 else 0, setting.number).toByteArray()
         check(payload.size == 20 && BleConnector.sendData(BleKey.SOS_SET, BleKeyFlag.UPDATE, payload)) {
             "긴급 연락처 저장 요청에 실패했습니다."
+        }
+        if (setting.name != null && setting.number.isNotEmpty()) {
+            // The name cannot set the dial target. Confirm the standard write first.
+            check(readNumber() == setting.copy(name = null)) {
+                "워치에서 전화번호 변경을 확인하지 못했습니다. SOS 설정을 다시 열어주세요."
+            }
+            exchangeName(setting, write = true)
         }
     }
 

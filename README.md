@@ -27,6 +27,8 @@ Kotlin 소스는 [app/src/main/java/com/mw/update4g17k](app/src/main/java/com/mw
 | `MusicTransfer.kt`, `WatchMusic.kt` | 선택한 MP3 파일을 워치로 전송합니다. 워치에 저장된 곡 목록을 조회하고 사용자가 선택한 곡을 삭제합니다. |
 | `WatchNotificationListenerService.kt`, `WatchNotificationRelay.kt` | 스마트폰의 알림 등록과 해제 이벤트를 받아 사용자 설정에 따라 워치로 전달합니다. |
 | `WatchSettingsUi.kt`, `WatchSettings.kt` | SOS 번호, 즐겨찾기 연락처, 세계시계 설정 화면을 제공합니다. 워치에 설정을 요청하고 응답을 받아 화면에 반영합니다. |
+| `SosEditor.kt`, `SosContact.kt`, `SosCallerId.kt` | 긴급 연락처의 번호와 이름을 편집합니다. 워치에 저장된 이름과 스마트폰 주소록에서 찾은 이름을 구분해 표시합니다. |
+| `SosWatchFont.kt`, `SosNameRequest.kt`, `SettingsBridge.kt` | 워치에서 표시할 수 있는 문자로 이름을 정리합니다. 이름 저장을 지원하는 워치에 BLE로 이름을 쓰거나 읽고 전송 결과와 응답을 확인합니다. |
 | `WeatherSync.kt`, `KmaClient.kt`, `KmaForecast.kt` | 기상청에서 관측값과 예보를 조회해 워치에 표시할 날씨 정보로 변환합니다. 워치 요청이나 예약된 갱신 시점에 맞춰 동기화합니다. |
 
 ## 워치 연결과 데이터

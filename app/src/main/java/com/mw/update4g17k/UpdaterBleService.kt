@@ -39,6 +39,7 @@ import com.szabh.smable3.entity.FileTransfer
 import com.szabh.smable3.entity.MultipleFileTransfer
 import com.szabh.smable3.entity.BleDeviceInfo
 import com.szabh.smable3.entity.BleSOSSettings
+import com.szabh.smable3.entity.BleThirdPartyData
 import com.szabh.smable3.entity.BleWorldClock
 import com.szabh.smable3.entity.BleTime
 import com.szabh.smable3.entity.BleTimeZone
@@ -310,6 +311,10 @@ class UpdaterBleService : Service() {
             }
         }
 
+        override fun onBleThirdPartyDataUpdate(thirdPartyData: BleThirdPartyData) {
+            settings?.sosNameData(thirdPartyData.mType, thirdPartyData.mSize, thirdPartyData.mIndex, thirdPartyData.mData)
+        }
+
         override fun onReadSOSSettings(sosSettings: BleSOSSettings) {
             settings?.sos(sosSettings, false)
         }
@@ -532,6 +537,10 @@ class UpdaterBleService : Service() {
             completed: Int,
             bleKey: BleKey
         ) {
+            if (bleKey == BleKey.APP_FILE) {
+                settings?.sosNameProgress(status, errorCode, total, completed)
+                return
+            }
             if (bleKey == BleKey.CONTACT) {
                 settings?.contacts(status, total, completed)
                 return

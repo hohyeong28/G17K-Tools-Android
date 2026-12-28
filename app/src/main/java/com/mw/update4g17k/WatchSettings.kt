@@ -1,12 +1,27 @@
 package com.mw.update4g17k
 
 internal data class WatchCity(val id: Int, val name: String, val offset: Int, val local: Boolean = false)
-internal data class SosSetting(val number: String, val enabled: Boolean) {
+// null = legacy number-only protocol. Empty = the watch supports names but none is set.
+internal data class SosSetting(val number: String, val enabled: Boolean, val name: String? = null) {
     override fun toString() = "SOS(enabled=$enabled)"
 }
 
+internal fun normalizeSosName(raw: String): String {
+    val name = raw.trim()
+    require(name.none { it.isISOControl() || it == '\u2028' || it == '\u2029' }) {
+        "이름에 줄바꿈이나 제어 문자를 사용할 수 없습니다."
+    }
+    val bytes = runCatching { name.encodeToByteArray(throwOnInvalidSequence = true) }.getOrNull()
+    require(bytes != null && bytes.size <= 32) {
+        "연락처 이름은 32바이트 이내로 입력하세요. 한글은 최대 10자입니다."
+    }
+    return name
+}
+
+internal fun compactWatchPhone(raw: String) = raw.filterNot { it.isWhitespace() || it in "-()." }
+
 internal fun normalizeWatchPhone(raw: String, maxLength: Int): String {
-    val number = raw.filterNot { it.isWhitespace() || it in "-()." }
+    val number = compactWatchPhone(raw)
     require(number.matches(Regex("\\+?[0-9]{3,}"))) {
         "숫자로 전화번호를 입력하세요. 국제번호는 +로 시작할 수 있습니다."
     }
@@ -24,19 +39,55 @@ internal interface WatchSettingsIo {
     fun replaceContacts(bytes: ByteArray)
 }
 
-internal fun WatchSettingsIo.saveSos(previous: SosSetting, desired: SosSetting) {
+internal fun WatchSettingsIo.saveSos(
+    previous: SosSetting, desired: SosSetting, onWriteStarted: () -> Unit = {}
+) {
     require(!desired.enabled || desired.number.isNotEmpty()) { "긴급 연락처를 먼저 등록하세요." }
-    // The watch UI terminates the 18-byte number field at byte 17.
+    require((previous.name == null) == (desired.name == null)) {
+        "워치의 이름 저장 기능을 다시 확인하세요."
+    }
+    desired.name?.let { name ->
+        require(normalizeSosName(name) == name && (name.isEmpty() || desired.number.isNotEmpty())) {
+            "이름과 긴급 전화번호를 확인하세요."
+        }
+    }
+    // The legacy SOS record supports up to 17 phone characters.
     if (desired.number.isNotEmpty()) require(normalizeWatchPhone(desired.number, 17) == desired.number)
-    check(readSos() == previous) { "워치의 SOS 설정이 변경됐습니다. 다시 열어 확인하세요." }
+    val current = readSos()
+    if (current != previous) throw SosSaveFailure(current, attempted = false)
     if (previous == desired) return
-    updateSos(desired)
-    check(readSos() == desired) { "워치의 SOS 설정이 일치하지 않습니다. 다시 확인하세요." }
+
+    // SOS_SET can already have changed the actual dial target when the name
+    // transfer fails. Never resend a write here, never report the preflight read.
+    onWriteStarted()
+    val actual = try {
+        updateSos(desired)
+        readSos()
+    } catch (e: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw SosSaveFailure(null, attempted = true, cause = e)
+    } catch (e: Exception) {
+        // The same session guard rejects disconnected or expired transactions.
+        // A lost acknowledgement can still be resolved by a complete fresh read.
+        try {
+            readSos()
+        } catch (readError: Exception) {
+            if (readError is InterruptedException) Thread.currentThread().interrupt()
+            throw SosSaveFailure(null, attempted = true, cause = e)
+        }
+    }
+    if (actual != desired) throw SosSaveFailure(actual, attempted = true)
 }
 
-internal enum class SettingTopic { SOS, CITIES, CONTACTS }
+internal class SosSaveFailure(
+    val actual: SosSetting?, val attempted: Boolean, cause: Exception? = null
+) : IllegalStateException("워치의 SOS 설정을 확인하세요.", cause)
+
+internal enum class SettingTopic { SOS, SOS_NAME, CITIES, CONTACTS }
 internal sealed class SettingEvent(val topic: SettingTopic) {
     class Sos(val value: SosSetting) : SettingEvent(SettingTopic.SOS)
+    class NameData(val data: ByteArray) : SettingEvent(SettingTopic.SOS_NAME)
+    class NameAck(val ok: Boolean, val code: Int, val total: Int, val done: Int) : SettingEvent(SettingTopic.SOS_NAME)
     class Cities(val items: List<WatchCity>) : SettingEvent(SettingTopic.CITIES)
     class Contacts(val total: Int, val done: Int, val deletion: Boolean = false) : SettingEvent(SettingTopic.CONTACTS)
     class Error(topic: SettingTopic, val message: String) : SettingEvent(topic)
@@ -72,7 +123,8 @@ internal class SettingsReplies(private val timeout: Long = 10_000) {
         check(!expired) { "이전 설정 응답이 지연됐습니다. 워치를 다시 연결하세요." }
     }
 
-    fun exchange(topic: SettingTopic, deleting: Boolean = false, send: () -> Boolean): SettingEvent {
+    fun exchange(topic: SettingTopic, deleting: Boolean = false, nameRequest: SosNameRequest? = null,
+                 send: () -> Boolean): SettingEvent {
         val slot = Pending(topic)
         synchronized(this) {
             check(pending == null) { "설정 전송 중입니다." }
@@ -91,6 +143,10 @@ internal class SettingsReplies(private val timeout: Long = 10_000) {
                 }
                 checkReady()
                 if (event is SettingEvent.Error) error(event.message)
+                if (nameRequest != null) {
+                    val reply = nameRequest.accept(event) ?: continue
+                    return reply
+                }
                 if (event is SettingEvent.Contacts) {
                     if (event.deletion != deleting) continue
                     if (deleting) return event
