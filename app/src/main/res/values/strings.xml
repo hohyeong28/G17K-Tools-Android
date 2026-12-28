@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">G17K Tools</string>
+    <string name="watch_notification_label">G17K Tools 워치 알림</string>
+    <string name="ble_channel_name">G17K Tools BLE Service</string>
+    <string name="ble_active_title">G17K Tools BLE active</string>
+</resources>

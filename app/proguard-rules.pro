@@ -1,0 +1,3 @@
+-keep class com.szabh.** { *; }
+-keep class com.bestmafen.** { *; }
+-keep class com.sifli.** { *; }

@@ -1,0 +1,107 @@
+package com.mw.update4g17k
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
+import androidx.core.net.toUri
+import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
+import android.os.CancellationSignal
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+
+// Worker thread only. A missing or revoked grant suspends weather without launching a picker.
+internal fun Context.readWeatherKey(): WeatherCredential? {
+    val resolver = contentResolver
+    val saved = getSharedPreferences("bntdb", Context.MODE_PRIVATE).getString("bnt_root_uri", null)
+    val grants = resolver.persistedUriPermissions.mapNotNull {
+        if (it.isReadPermission) runCatching { it.uri.folderGrant() }.getOrNull() else null
+    }
+    val grant = selectGrant(grants, saved, "WEATHER") ?: return null
+    val tree = grant.uri.toUri()
+    val folder = resolver.bntDirectory(tree, "WEATHER")
+    val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folder)
+    val columns = arrayOf(Document.COLUMN_DISPLAY_NAME, Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE)
+    val id = resolver.query(children, columns, null, null, null)?.use { cursor ->
+        var found: String? = null
+        while (cursor.moveToNext()) {
+            if (cursor.getString(2) == Document.MIME_TYPE_DIR ||
+                !cursor.getString(0).equals("weather.txt", true)) continue
+            if (found != null) return null
+            found = cursor.getString(1)
+        }
+        found
+    } ?: return null
+    return resolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id))?.use(::weatherKey)
+}
+
+internal class WeatherLocation(private val context: Context) {
+    // No background location permission, no repeating updates, no stored location history.
+    private var last: Location? = null
+    private var lastAttempt = -1L
+
+    private fun allowed() = listOf(Manifest.permission.ACCESS_COARSE_LOCATION,
+        Manifest.permission.ACCESS_FINE_LOCATION).any {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun age(fix: Location): Long =
+        (SystemClock.elapsedRealtimeNanos() - fix.elapsedRealtimeNanos) / 1_000_000
+
+    private fun consider(fix: Location?) {
+        if (fix == null || age(fix) !in 0L..12 * HOUR_MS ||
+            (fix.hasAccuracy() && fix.accuracy > 10_000) ||
+            (fix.latitude == 0.0 && fix.longitude == 0.0)) return
+        if (last == null || fix.elapsedRealtimeNanos > last!!.elapsedRealtimeNanos) last = fix
+    }
+
+    @SuppressLint("MissingPermission")
+    fun point(visible: () -> Boolean): WeatherPoint? {
+        if (!allowed()) {
+            last = null
+            return null
+        }
+        val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        if (!LocationManagerCompat.isLocationEnabled(manager)) return null
+        val network = LocationManager.NETWORK_PROVIDER
+        val gps = LocationManager.GPS_PROVIDER
+        for (provider in listOf(network, gps, LocationManager.PASSIVE_PROVIDER)) {
+            consider(runCatching { manager.getLastKnownLocation(provider) }.getOrNull())
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (visible() && (last == null || age(last!!) > 10 * 60_000L) &&
+            (lastAttempt < 0 || now - lastAttempt > 120_000)) {
+            lastAttempt = now
+            val fine = ContextCompat.checkSelfPermission(context,
+                Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            for (provider in listOf(network, gps)) {
+                if (!visible() || (provider == gps && !fine)) break
+                if (!runCatching { manager.isProviderEnabled(provider) }.getOrDefault(false)) continue
+                val signal = CancellationSignal()
+                val result = CountDownLatch(1)
+                var location: Location? = null
+                try {
+                    LocationManagerCompat.getCurrentLocation(manager, provider, signal, Executor { it.run() }) {
+                        location = it
+                        result.countDown()
+                    }
+                    if (result.await(if (provider == gps) 7L else 4L, TimeUnit.SECONDS)) consider(location)
+                } catch (_: RuntimeException) {
+                    // A provider can be disabled while waiting for the one-shot fix.
+                } finally {
+                    signal.cancel()
+                }
+                if (last?.let { age(it) in 0L..10 * 60_000L } == true) break
+            }
+        }
+        val fix = last?.takeIf { age(it) in 0L..12 * HOUR_MS } ?: return null
+        return WeatherPoint(fix.latitude, fix.longitude).takeIf { it.region() != null }
+    }
+}
