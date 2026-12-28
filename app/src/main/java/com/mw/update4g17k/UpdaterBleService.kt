@@ -409,7 +409,7 @@ class UpdaterBleService : Service() {
             settings?.timedOut(bleKey)
             if (bleKeyFlag == BleKeyFlag.UPDATE &&
                 (bleKey == BleKey.WEATHER_FORECAST2 || bleKey == BleKey.WEATHER_REALTIME2)) {
-                mainHandler.post { weather.reply(bleKey, false) }
+                mainHandler.post { weather.reply(bleKey, false, timedOut = true) }
             }
             if (bleKey == BleKey.WATCHFACE_ID && bleKeyFlag == BleKeyFlag.READ) files.faceIdsReply(null)
             if (bleKey == BleKey.WATCH_FACE) files.faceProgress(false, -1, 0, 0)

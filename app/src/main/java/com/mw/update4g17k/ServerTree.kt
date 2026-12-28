@@ -1,12 +1,22 @@
 package com.mw.update4g17k
 
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import java.io.InputStream
 
 internal fun Uri.folderGrant() = FolderGrant(toString(), authority, DocumentsContract.getTreeDocumentId(this))
+
+internal fun Context.savedBntRoot(): Uri? {
+    val saved = getSharedPreferences("bntdb", Context.MODE_PRIVATE).getString("bnt_root_uri", null)
+    val grants = contentResolver.persistedUriPermissions.mapNotNull { permission ->
+        if (!permission.isReadPermission) null
+        else runCatching { permission.uri.folderGrant() }.getOrNull()
+    }
+    return selectRootGrant(grants, saved)?.let { Uri.parse(it.uri) }
+}
 
 // Use the provider's child document IDs, keeping the original tree grant for every read.
 internal fun ContentResolver.bntDirectory(tree: Uri, child: String): String =

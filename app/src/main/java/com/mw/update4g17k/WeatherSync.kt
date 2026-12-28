@@ -81,16 +81,19 @@ internal class WeatherPackets(report: WeatherReport) {
     }
 }
 
-private fun enqueueWeather(packet: WeatherPackets) =
-    BleConnector.sendData(BleKey.WEATHER_FORECAST2, BleKeyFlag.UPDATE, packet.forecast) &&
-        BleConnector.sendData(BleKey.WEATHER_REALTIME2, BleKeyFlag.UPDATE, packet.realtime)
+private fun enqueueWeather(packet: WeatherPackets, stage: (String) -> Unit): Boolean {
+    stage("예보 전송 요청")
+    if (!BleConnector.sendData(BleKey.WEATHER_FORECAST2, BleKeyFlag.UPDATE, packet.forecast)) return false
+    stage("실시간 날씨 전송 요청")
+    return BleConnector.sendData(BleKey.WEATHER_REALTIME2, BleKeyFlag.UPDATE, packet.realtime)
+}
 
 // Main-thread session state. Network, SAF and location work share a single cancellable worker.
 internal class WeatherSync(private val context: Context, private val files: WatchFiles,
                            private val ready: () -> Boolean, private val busy: () -> Boolean,
                            private val client: KmaClient = KmaClient(),
                            private val connection: () -> Any? = { BleConnector.mBluetoothGatt },
-                           private val enqueue: (WeatherPackets) -> Boolean = ::enqueueWeather) {
+                           private val enqueue: (WeatherPackets, (String) -> Unit) -> Boolean = ::enqueueWeather) {
     companion object {
         private var current: WeakReference<WeatherSync>? = null
         @Volatile private var visible = false
@@ -140,6 +143,7 @@ internal class WeatherSync(private val context: Context, private val files: Watc
     private var requested = false
     private var refreshPending = false
     private var running = false
+    private var waitingForBle = false
     private var lastRequest = -60_000L
     private var failures = 0
     private val check = Runnable { start() }
@@ -165,6 +169,7 @@ internal class WeatherSync(private val context: Context, private val files: Watc
         session = null
         gatt = null
         lastSent = null
+        waitingForBle = false
         requested = false
         refreshPending = false
         running = false
@@ -196,14 +201,16 @@ internal class WeatherSync(private val context: Context, private val files: Watc
         if (!running) schedule(0)
     }
 
-    fun reply(key: BleKey, ok: Boolean) {
+    fun reply(key: BleKey, ok: Boolean, timedOut: Boolean = false) {
         if (!valid() || !waitingFor.remove(key)) return
+        val part = if (key == BleKey.WEATHER_FORECAST2) "예보" else "실시간"
+        if (ok) status("$part 워치 응답 정상 · ${2 - waitingFor.size}/2")
         if (!ok) {
             waitingFor.clear()
             pendingPacket = null
             lastSent = null
-            val part = if (key == BleKey.WEATHER_FORECAST2) "예보" else "실시간"
-            status("날씨 재전송 대기 · $part 응답 실패 또는 시간 초과")
+            val cause = if (timedOut) "응답 시간 초과" else "워치 실패 응답"
+            status("날씨 재전송 대기 · $part $cause")
             if (!running) retry()
         } else if (waitingFor.isEmpty()) {
             val report = lastSent ?: return
@@ -227,7 +234,13 @@ internal class WeatherSync(private val context: Context, private val files: Watc
     private fun start() {
         val token = session ?: return
         if (!valid() || running) return
-        if (runCatching { busy() }.getOrDefault(true)) { schedule(5000); return }
+        if (runCatching { busy() }.getOrDefault(true)) {
+            if (!waitingForBle) status("다른 BLE 작업 진행 중 · 날씨 조회 대기")
+            waitingForBle = true
+            schedule(5000)
+            return
+        }
+        waitingForBle = false
         running = true
         refreshPending = false
         val watch = requested
@@ -235,34 +248,53 @@ internal class WeatherSync(private val context: Context, private val files: Watc
         task = worker.submit {
             var delay = 0L
             var message = "날씨 조회 재시도 대기"
+            // Only fixed descriptions and counts cross to the in-app log.
+            fun progress(text: String) {
+                main.post { if (session === token) status(text) }
+            }
+            var stage = "인증키 확인"
             val report = try {
-                val key = runCatching { context.readWeatherKey() }.getOrNull()
-                if (key == null) {
-                    client.clear()
-                    message = "BnTDB 폴더 권한 또는 weather.txt 확인"
-                    delay = 30 * 60_000L
+                val key = context.readWeatherKey(::progress)
+                stage = "위치 확인"
+                val point = location.point({ message = it }) { visible && token === session }
+                if (point == null) {
+                    delay = 10 * 60_000L
                     null
                 } else {
-                    val point = location.point { visible && token === session }
-                    if (point == null) {
-                        message = "국내 위치 정보 대기"
-                        delay = 10 * 60_000L
-                        null
-                    } else {
-                        val data = client.load(key, point, System.currentTimeMillis(),
-                            if (watch) HOUR_MS else 3 * HOUR_MS,
-                            missing = { message = "날씨 미전송 · 필수 정보 누락 또는 오류($it) · 재시도 대기" }
-                        ) { token === session }
-                        // A disconnect or a replaced / removed key invalidates in-flight work.
-                        data?.takeIf { token === session && key.sameAs(context.readWeatherKey()) }
+                    progress("국내 위치 확인 완료")
+                    stage = "날씨 조회"
+                    progress("$stage · 캐시 확인")
+                    val data = client.load(key, point, System.currentTimeMillis(),
+                        if (watch) HOUR_MS else 3 * HOUR_MS,
+                        missing = { message = "날씨 미전송 · 필수 정보 누락 또는 오류($it)" },
+                        log = ::progress
+                    ) { token === session }
+                    // A disconnect or a replaced / removed key invalidates in-flight work.
+                    stage = "전송 전 인증키 재확인"
+                    data?.takeIf {
+                        if (token !== session) false
+                        else key.sameAs(context.readWeatherKey()).also { same ->
+                            if (!same) message = "날씨 미전송 · 조회 중 인증키 변경"
+                            else progress("전송 전 인증키 재확인 완료")
+                        }
                     }
                 }
-            } catch (_: WeatherDenied) {
+            } catch (e: WeatherFileFailure) {
+                if (stage == "인증키 확인") {
+                    client.clear()
+                    delay = 30 * 60_000L
+                }
+                message = "$stage 실패 · ${e.reason}"
+                null
+            } catch (e: WeatherDenied) {
                 client.clear()
-                message = "날씨 API 인증 또는 이용 한도 확인"
+                message = "날씨 API 인증 또는 이용 한도 확인 · ${e.reason}"
                 delay = HOUR_MS
                 null
-            } catch (_: Exception) { null }
+            } catch (_: Exception) {
+                message = "$stage 중 처리 오류 · 재시도 대기"
+                null
+            }
             main.post {
                 if (session !== token) return@post
                 if (!valid()) { running = false; return@post }
@@ -273,7 +305,7 @@ internal class WeatherSync(private val context: Context, private val files: Watc
                         schedule(500)
                     }
                     report == null -> {
-                        status(message)
+                        status(if (!requested && delay > 0) "$message · ${delay / 60_000}분 후 재시도" else message)
                         running = false
                         if (requested) schedule(500) else if (delay > 0) schedule(delay) else retry()
                     }
@@ -301,16 +333,20 @@ internal class WeatherSync(private val context: Context, private val files: Watc
                 // Never hold a completed response over an OTA or a long file transfer.
                 running = false
                 requested = requested || force
+                status("다른 BLE 작업 진행 중 · 날씨 전송 대기")
+                waitingForBle = true
                 schedule(5000)
                 return
             }
+            var stage = "날씨 패킷 생성"
             val packet = runCatching {
                 WeatherPackets(report).takeIf { payload ->
-                    files.sendIfIdle { valid() && !busy() && enqueue(payload) }
+                    stage = "BLE 전송 가능 상태 확인"
+                    files.sendIfIdle { valid() && !busy() && enqueue(payload) { stage = it } }
                 }
             }.getOrNull()
             if (packet == null) {
-                status("날씨 전송 대기")
+                status("$stage 실패 · 날씨 재전송 대기")
                 requested = requested || force
                 retry()
                 return
@@ -320,8 +356,10 @@ internal class WeatherSync(private val context: Context, private val files: Watc
             waitingFor.clear()
             waitingFor.add(BleKey.WEATHER_FORECAST2)
             waitingFor.add(BleKey.WEATHER_REALTIME2)
-            status("날씨 전송 요청")
+            status("예보 및 실시간 날씨 전송 요청 · 워치 응답 대기")
             Log.i("G17KWeather", "Weather queued, forecast days=" + report.days.count { it != null })
+        } else {
+            status("동일한 날씨 데이터 · 중복 전송 생략")
         }
         running = false
         requested = false

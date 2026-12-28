@@ -37,6 +37,8 @@ import java.util.Locale
 class MainActivity : android.app.Activity() {
 
     companion object {
+        private const val REQUEST_BNT_ROOT = 1009
+        private const val ROOT_DECLINED = "bnt_root_declined"
         private const val REQUEST_QR = 1008
         private const val REQUEST_PHOTO = 1007
         private const val REQUEST_MUSIC = 1006
@@ -200,6 +202,7 @@ class MainActivity : android.app.Activity() {
 
         Log.d(TAG, "MainActivity onCreate")
 
+        rootChecked = savedInstanceState?.getBoolean("rootChecked") == true
         buildUi()
         savedInstanceState?.getBundle("alertDialog")?.let { showAlertSettings(it) }
         savedInstanceState?.getBundle("faceEditor")?.let { showWatchFace(it) }
@@ -278,6 +281,7 @@ class MainActivity : android.app.Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putBoolean("rootChecked", rootChecked)
         faceEditor?.let { outState.putBundle("faceEditor", it.draft()) }
         alertDialog?.let { outState.putBundle("alertDialog", it.draft()) }
     }
@@ -291,17 +295,22 @@ class MainActivity : android.app.Activity() {
     private var dbWorker: Thread? = null
     private val folderPrefs by lazy { getSharedPreferences("bntdb", MODE_PRIVATE) }
 
-    private fun savedTree(child: String = "SERVER"): Uri? {
-        val grants = contentResolver.persistedUriPermissions.mapNotNull { permission ->
-            if (!permission.isReadPermission) null
-            else runCatching { permission.uri.folderGrant() }.getOrNull()
-        }
-        return selectGrant(grants, folderPrefs.getString("bnt_root_uri", null), child)
-            ?.let { Uri.parse(it.uri) }
+    private var rootChecked = false
+
+    // Only the foreground activity may open the picker. Do not stack it on a
+    // runtime permission dialog or reopen it after rotation or cancellation.
+    private fun checkStartupRoot() {
+        if (rootChecked || isFinishing || isDestroyed || dbWorker != null ||
+            FirmwareOta.state != null || MusicTransfer.state != null || FaceTransfer.state != null) return
+        val prompt = shouldRequestRoot(savedBntRoot() != null,
+            folderPrefs.getBoolean(ROOT_DECLINED, false), rootChecked)
+        rootChecked = true
+        if (prompt) chooseTree(REQUEST_BNT_ROOT)
     }
 
     private fun chooseTree(request: Int = REQUEST_SERVER) {
-        showDb("내장 저장공간에서 $BNT_PATH 폴더를 선택하세요. SERVER와 FIRMWARE에 함께 사용됩니다.")
+        rootChecked = true
+        showDb("내장 저장공간에서 $BNT_PATH 폴더를 선택하세요. DB, 펌웨어, 날씨에 함께 사용됩니다.")
         val picker = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
             if (Build.VERSION.SDK_INT >= 26) {
@@ -344,10 +353,11 @@ class MainActivity : android.app.Activity() {
             if (resultCode == RESULT_OK && data != null) confirmMusic(data)
             return
         }
-        if (requestCode !in listOf(REQUEST_SERVER, REQUEST_FIRMWARE, REQUEST_CLUBS)) return
+        if (requestCode !in listOf(REQUEST_BNT_ROOT, REQUEST_SERVER, REQUEST_FIRMWARE, REQUEST_CLUBS)) return
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) {
-            showDb("폴더 선택 취소")
+            folderPrefs.edit().putBoolean(ROOT_DECLINED, true).apply()
+            showDb("폴더 선택 취소 · DB 또는 펌웨어 업데이트에서 BnTDB를 선택할 수 있습니다.")
             return
         }
         updateJob("BnTDB 폴더 접근 권한 확인 중…") {
@@ -356,10 +366,11 @@ class MainActivity : android.app.Activity() {
             check(contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri == uri }) {
                 "폴더 읽기 권한을 저장하지 못했습니다. 내장 저장공간의 BnTDB 폴더를 선택하세요."
             }
-            folderPrefs.edit().putString("bnt_root_uri", uri.toString()).apply()
+            folderPrefs.edit().putString("bnt_root_uri", uri.toString()).remove(ROOT_DECLINED).apply()
             return@updateJob {
                 WeatherSync.accessChanged()
                 when (requestCode) {
+                    REQUEST_BNT_ROOT -> showDb("BnTDB 폴더 읽기 권한 저장 완료")
                     REQUEST_FIRMWARE -> requestFirmware()
                     REQUEST_CLUBS -> requestClubs()
                     else -> compareDb(uri)
@@ -500,7 +511,7 @@ class MainActivity : android.app.Activity() {
     private var dbDialog: android.app.Dialog? = null
     private fun requestDb() {
         if (!watchReady()) return
-        val uri = savedTree()
+        val uri = savedBntRoot()
         if (uri != null) {
             compareDb(uri)
         } else {
@@ -779,7 +790,7 @@ class MainActivity : android.app.Activity() {
     }
     private fun requestFirmware() {
         if (!watchReady()) return
-        val firmwareTree = savedTree("FIRMWARE")
+        val firmwareTree = savedBntRoot()
         if (firmwareTree == null) {
             chooseTree(REQUEST_FIRMWARE)
             return
@@ -838,7 +849,7 @@ class MainActivity : android.app.Activity() {
 
     private fun requestClubs(prompt: Boolean = true) {
         if (!watchReady()) return
-        val uri = savedTree()
+        val uri = savedBntRoot()
         if (uri == null) {
             chooseTree(REQUEST_CLUBS)
             return
@@ -1100,8 +1111,11 @@ class MainActivity : android.app.Activity() {
     }
 
     private fun requestPostNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (hasPermission(Manifest.permission.POST_NOTIFICATIONS)) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+            checkStartupRoot()
+            return
+        }
 
         ActivityCompat.requestPermissions(
             this,
@@ -1180,6 +1194,7 @@ class MainActivity : android.app.Activity() {
                 } else {
                     setBleStatusDisconnected("Required BLE/location permission missing")
                     setAgpsStatus("Permission missing; service not started")
+                    checkStartupRoot()
                 }
             }
 
@@ -1193,6 +1208,7 @@ class MainActivity : android.app.Activity() {
                         "Foreground service notification permission not granted"
                     }
                 )
+                checkStartupRoot()
             }
         }
     }
