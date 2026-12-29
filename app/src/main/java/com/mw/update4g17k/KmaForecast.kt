@@ -34,7 +34,8 @@ internal data class WeatherReport(val point: WeatherPoint, val city: String, val
                                   val reusedFields: List<String> = emptyList(),
                                   val mediumGaps: Map<Int, String> = emptyMap()) {
     fun usable(at: Long, here: WeatherPoint, maxAge: Long) =
-        kstDay(at) == kstDay(acquired) && at - acquired in 0L until maxAge && point.kmTo(here) < 10
+        kstDay(at) == kstDay(acquired) && at - acquired in 0L until maxAge &&
+            point.grid() == here.grid() && point.district == here.district
 }
 
 internal fun JsonObject.field(name: String): String? =

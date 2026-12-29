@@ -3,7 +3,15 @@ package com.mw.update4g17k
 import kotlin.math.*
 
 // The API asks for different spatial units for village, medium-range, UV and ASOS.
-internal data class WeatherPoint(val lat: Double, val lon: Double) {
+internal data class WeatherPoint @JvmOverloads constructor(val lat: Double, val lon: Double, val district: String? = null) {
+    // Keep the full administrative district for cache checks, shorten only the label.
+    fun cityLabel(fallback: String): String {
+        val full = district ?: return fallback
+        // Counties outside metropolitan cities have no parent city.
+        return if (full.startsWith("강원 ") || full.startsWith("경남 ")) full.substringAfter(' ')
+               else full.substringBefore(' ')
+    }
+
     fun kmTo(other: WeatherPoint) = 111.195 * hypot(lat - other.lat,
         (lon - other.lon) * cos(Math.toRadians((lat + other.lat) / 2)))
 
@@ -22,6 +30,8 @@ internal data class WeatherPoint(val lat: Double, val lon: Double) {
     }
 
     fun region(): WeatherRegion? {
+        // A confirmed Korean polygon also covers islands outside the legacy bounds.
+        if (district != null) return regions.minByOrNull { kmTo(it.center) }
         if (lat !in 33.05..38.65 || lon !in 124.5..131.95) return null
         // Suppress observations abroad, including Tsushima and the North Korean coast.
         if (lon > 129.7 && (lat !in 37.1..37.65 || lon < 130.7)) return null

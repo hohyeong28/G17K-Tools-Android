@@ -135,11 +135,13 @@ internal class KmaClient(private val download: (String, WeatherCredential) -> St
     // Single worker only. Cache issue-specific responses in RAM; never persist credentials.
     private var credential: ByteArray? = null
     private var recent: WeatherReport? = null
+    private var productGrid: Pair<Int, Int>? = null
     private val products = LinkedHashMap<String, List<JsonObject>>()
 
     fun clear() {
         credential = null
         recent = null
+        productGrid = null
         products.clear()
     }
 
@@ -154,10 +156,25 @@ internal class KmaClient(private val download: (String, WeatherCredential) -> St
             credential = fingerprint
         }
         val area = point.region() ?: return null
+        val grid = point.grid()
+        val name = point.cityLabel(area.name)
+        log("현재 지역 $name · 기상청 격자 $grid")
+        recent?.let { old ->
+            val before = old.point.grid()
+            if (before != grid) {
+                log("격자 변경 · ${old.city} $before → $name $grid · 날씨 재조회")
+            } else if (old.city != name) {
+                log("같은 격자 내 지역 변경 · ${old.city} → $name")
+            }
+        }
+        if (grid != productGrid) {
+            products.clear()
+            productGrid = grid
+        }
         recent?.takeIf { it.usable(now, point, maxAge) }?.let { log("기존 날씨 데이터 재사용"); return it }
         log("기상청 날씨 조회 시작")
         val errors = linkedSetOf<String>()
-        val (x, y) = point.grid()
+        val (x, y) = grid
         val today = kstDay(now)
         fun incomplete(field: String) {
             val details = if (errors.isEmpty()) "" else " · 조회 중 " + errors.joinToString(", ")
@@ -320,7 +337,7 @@ internal class KmaClient(private val download: (String, WeatherCredential) -> St
         val current = data.current(days[0], visibility, todayUv) ?: return null
         days[0] = current
         if (!active()) return null
-        return WeatherReport(point, area.name, now, current, days,
+        return WeatherReport(point, name, now, current, days,
             mediumDays, reusedDays, reusedFields, mediumGaps)
             .also { recent = it; log("날씨 데이터 수신 완료 · 예보 ${it.days.count { day -> day != null }}일") }
     }

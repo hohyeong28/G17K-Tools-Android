@@ -91,12 +91,14 @@ private fun enqueueWeather(packet: WeatherPackets, stage: (String) -> Unit): Boo
 // Main-thread session state. Network, SAF and location work share a single cancellable worker.
 internal class WeatherSync(private val context: Context, private val files: WatchFiles,
                            private val ready: () -> Boolean, private val busy: () -> Boolean,
+                           private val locationService: () -> Boolean = { false },
                            private val client: KmaClient = KmaClient(),
                            private val connection: () -> Any? = { BleConnector.mBluetoothGatt },
                            private val enqueue: (WeatherPackets, (String) -> Unit) -> Boolean = ::enqueueWeather) {
     companion object {
         private var current: WeakReference<WeatherSync>? = null
-        @Volatile private var visible = false
+        @Volatile var visible = false
+            private set
 
         // Main thread only. Buffer unseen messages without retaining the activity.
         private const val MAX_PENDING_LOGS = 20
@@ -124,6 +126,7 @@ internal class WeatherSync(private val context: Context, private val files: Watc
     @Volatile private var session: Any? = null
     private var gatt: Any? = null
     private var task: Future<*>? = null
+    private var probe: Future<*>? = null
     private var lastSent: WeatherReport? = null
     private var pendingPacket: WeatherPackets? = null
     private val waitingFor = mutableSetOf<BleKey>()
@@ -140,11 +143,83 @@ internal class WeatherSync(private val context: Context, private val files: Watc
         }
     }
 
-    private var requested = false
+    @Volatile private var requested = false
+    private var handlingWatch = false
+    private var movement = WeatherMovement()
+    private var queuedGrid: Pair<Int, Int>? = null
+    private var passiveListening: Boolean? = null
+    private var waitingForFix = false
+    private var checkAfterReply = false
+    private val replyDeadline = Runnable {
+        waitingFor.firstOrNull()?.let { reply(it, false, timedOut = true) }
+    }
+    private val moveCheck = Runnable {
+        queuedGrid = null
+        if (!running && !requested) start()
+    }
+
+    private fun listenForMovement() {
+        val token = session ?: return
+        val listening = location.listen { grid, changed ->
+            if (session === token && valid() && (changed || waitingForFix)) onGrid(grid)
+        }
+        if (listening != passiveListening) {
+            passiveListening = listening
+            status(if (listening) "Passive Location 감지 시작 · 30분 보조 확인"
+                   else "Passive Location 사용 불가 · 30분 보조 확인 유지")
+        }
+    }
+
+    private fun onGrid(grid: Pair<Int, Int>) {
+        if (waitingForFix && !running) {
+            waitingForFix = false
+            schedule(0)
+            return
+        }
+        if (running || requested) return // Check the latest fix again before publishing.
+        if (grid == queuedGrid) return
+        main.removeCallbacks(moveCheck)
+        queuedGrid = null
+        if (!movement.changed(grid)) return
+        val wait = movement.waitMs(grid, false, SystemClock.elapsedRealtime())
+        queuedGrid = grid
+        val action = if (wait == 0L) "날씨 확인" else "${(wait + 59999) / 60000}분 이내 재확인"
+        status("기상청 격자 이동 · ${movement.sentGrid} → $grid · $action")
+        main.postDelayed(moveCheck, wait)
+    }
+
+    // Independent cadence: a same-grid probe must not postpone a regular
+    // refresh, the midnight rollover or an error retry.
+    private val backup = object : Runnable {
+        override fun run() {
+            val token = session ?: return
+            main.postDelayed(this, WeatherMovement.CHECK_MS)
+            if (!valid()) return
+            listenForMovement()
+            if (running || requested || movement.sentGrid == null) return
+            status("30분 보조 위치 확인")
+            probe = worker.submit {
+                var reason = "위치 확인 실패"
+                val point = try {
+                    location.point(false, {}, { reason = it }, networkOnly = true) {
+                        token === session && !requested && (visible || locationService())
+                    }
+                } catch (_: InterruptedException) {
+                    return@submit
+                } catch (_: Exception) { null }
+                if (Thread.currentThread().isInterrupted) return@submit
+                main.post {
+                    if (session !== token || !valid() || running || requested) return@post
+                    if (point == null) status("보조 위치 확인 · $reason")
+                    else onGrid(location.latestGrid() ?: point.grid())
+                }
+            }
+        }
+    }
+
     private var refreshPending = false
     private var running = false
     private var waitingForBle = false
-    private var lastRequest = -60_000L
     private var failures = 0
     private val check = Runnable { start() }
 
@@ -157,6 +232,8 @@ internal class WeatherSync(private val context: Context, private val files: Watc
         session = Any()
         gatt = connection()
         current = WeakReference(this)
+        listenForMovement()
+        main.postDelayed(backup, WeatherMovement.CHECK_MS)
         status("날씨 확인 중")
         schedule(2000)
     }
@@ -174,7 +251,15 @@ internal class WeatherSync(private val context: Context, private val files: Watc
         refreshPending = false
         running = false
         failures = 0
-        lastRequest = -60_000
+        handlingWatch = false
+        waitingForFix = false
+        checkAfterReply = false
+        movement = WeatherMovement()
+        queuedGrid = null
+        location.stopListening()
+        passiveListening = null
+        probe?.cancel(true)
+        probe = null
         main.removeCallbacksAndMessages(null)
         task?.cancel(true)
         task = null
@@ -191,13 +276,19 @@ internal class WeatherSync(private val context: Context, private val files: Watc
     }
 
     private fun refresh() {
-        if (running) refreshPending = true else schedule(1200)
+        listenForMovement()
+        if (running) refreshPending = true else if (!requested || waitingForFix) schedule(1200)
     }
 
     fun watchRequest() {
-        if (!valid() || SystemClock.elapsedRealtime() - lastRequest < 30_000) return
-        lastRequest = SystemClock.elapsedRealtime()
+        if (!valid() || handlingWatch) return
+        // A watch read bypasses movement throttling, even during retry backoff.
+        probe?.cancel(true)
+        probe = null
+        main.removeCallbacks(moveCheck)
+        queuedGrid = null
         requested = true
+        status("워치 날씨 요청 수신")
         if (!running) schedule(0)
     }
 
@@ -205,18 +296,23 @@ internal class WeatherSync(private val context: Context, private val files: Watc
         if (!valid() || !waitingFor.remove(key)) return
         val part = if (key == BleKey.WEATHER_FORECAST2) "예보" else "실시간"
         if (ok) status("$part 워치 응답 정상 · ${2 - waitingFor.size}/2")
+        if (!ok || waitingFor.isEmpty()) main.removeCallbacks(replyDeadline)
         if (!ok) {
             waitingFor.clear()
             pendingPacket = null
             lastSent = null
             val cause = if (timedOut) "응답 시간 초과" else "워치 실패 응답"
             status("날씨 재전송 대기 · $part $cause")
-            if (!running) retry()
+            if (!running && !requested && !checkAfterReply) retry()
         } else if (waitingFor.isEmpty()) {
             val report = lastSent ?: return
             val packet = pendingPacket ?: return
             pendingPacket = null
             status("날씨 전송 완료 · ${kst(report.acquired, "HH:mm")} 기준\n" + packet.logDetails(report))
+        }
+        if (pendingPacket == null && checkAfterReply) {
+            checkAfterReply = false
+            schedule(0)
         }
     }
 
@@ -234,6 +330,11 @@ internal class WeatherSync(private val context: Context, private val files: Watc
     private fun start() {
         val token = session ?: return
         if (!valid() || running) return
+        if (pendingPacket != null) {
+            // Both SDK replies use the same two keys for every weather packet.
+            checkAfterReply = true
+            return
+        }
         if (runCatching { busy() }.getOrDefault(true)) {
             if (!waitingForBle) status("다른 BLE 작업 진행 중 · 날씨 조회 대기")
             waitingForBle = true
@@ -241,12 +342,19 @@ internal class WeatherSync(private val context: Context, private val files: Watc
             return
         }
         waitingForBle = false
+        waitingForFix = false
         running = true
         refreshPending = false
         val watch = requested
+        handlingWatch = watch
         requested = false
+        val baseline = movement
+        main.removeCallbacks(moveCheck)
+        queuedGrid = null
         task = worker.submit {
             var delay = 0L
+            var missingFix = false
+            var deferredUntil = 0L
             var message = "날씨 조회 재시도 대기"
             // Only fixed descriptions and counts cross to the in-app log.
             fun progress(text: String) {
@@ -256,9 +364,16 @@ internal class WeatherSync(private val context: Context, private val files: Watc
             val report = try {
                 val key = context.readWeatherKey(::progress)
                 stage = "위치 확인"
-                val point = location.point({ message = it }) { visible && token === session }
+                val point = location.point(watch, ::progress, { message = it }) {
+                    token === session && !requested && (visible || locationService())
+                }
                 if (point == null) {
+                    missingFix = true
                     delay = 10 * 60_000L
+                    null
+                } else if (baseline.waitMs(point.grid(), watch, SystemClock.elapsedRealtime()) > 0) {
+                    deferredUntil = baseline.nextAutomatic
+                    progress("격자 변경 · 자동 전송 20분 간격 적용")
                     null
                 } else {
                     progress("국내 위치 확인 완료")
@@ -268,7 +383,7 @@ internal class WeatherSync(private val context: Context, private val files: Watc
                         if (watch) HOUR_MS else 3 * HOUR_MS,
                         missing = { message = "날씨 미전송 · 필수 정보 누락 또는 오류($it)" },
                         log = ::progress
-                    ) { token === session }
+                    ) { token === session && !requested }
                     // A disconnect or a replaced / removed key invalidates in-flight work.
                     stage = "전송 전 인증키 재확인"
                     data?.takeIf {
@@ -297,23 +412,26 @@ internal class WeatherSync(private val context: Context, private val files: Watc
             }
             main.post {
                 if (session !== token) return@post
+                handlingWatch = false
                 if (!valid()) { running = false; return@post }
                 when {
-                    refreshPending -> {
+                    refreshPending || requested || (report != null && location.latestGrid() != report.point.grid()) -> {
                         running = false
                         requested = requested || watch
-                        schedule(500)
+                        schedule(if (requested) 0 else 500)
+                    }
+                    deferredUntil > 0 -> {
+                        running = false
+                        schedule((deferredUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
                     }
                     report == null -> {
                         status(if (!requested && delay > 0) "$message · ${delay / 60_000}분 후 재시도" else message)
                         running = false
-                        if (requested) schedule(500) else if (delay > 0) schedule(delay) else retry()
+                        waitingForFix = missingFix
+                        if (missingFix && watch) requested = true
+                        if (delay > 0) schedule(delay) else retry()
                     }
-                    requested && System.currentTimeMillis() - report.acquired >= HOUR_MS -> {
-                        running = false
-                        schedule(0)
-                    }
-                    else -> publish(token, report, watch || requested)
+                    else -> publish(token, report, watch)
                 }
             }
         }
@@ -325,6 +443,7 @@ internal class WeatherSync(private val context: Context, private val files: Watc
         val now = System.currentTimeMillis()
         if (!report.usable(now, report.point, if (force || requested) HOUR_MS else 3 * HOUR_MS)) {
             running = false
+            requested = requested || force
             schedule(1000)
             return
         }
@@ -351,11 +470,13 @@ internal class WeatherSync(private val context: Context, private val files: Watc
                 retry()
                 return
             }
+            movement = movement.sent(report.point.grid(), force, SystemClock.elapsedRealtime())
             lastSent = report
             pendingPacket = packet
             waitingFor.clear()
             waitingFor.add(BleKey.WEATHER_FORECAST2)
             waitingFor.add(BleKey.WEATHER_REALTIME2)
+            main.postDelayed(replyDeadline, 30_000)
             status("예보 및 실시간 날씨 전송 요청 · 워치 응답 대기")
             Log.i("G17KWeather", "Weather queued, forecast days=" + report.days.count { it != null })
         } else {

@@ -31,6 +31,8 @@ Kotlin 소스는 [app/src/main/java/com/mw/update4g17k](app/src/main/java/com/mw
 | `SosWatchFont.kt`, `SosNameRequest.kt`, `SettingsBridge.kt` | 워치에서 표시할 수 있는 문자로 이름을 정리합니다. 이름 저장을 지원하는 워치에 BLE로 이름을 쓰거나 읽고 전송 결과와 응답을 확인합니다. |
 | `FolderGrant.kt`, `ServerTree.kt` | 앱 시작 시 저장된 `Download/BnTDB` 읽기 권한을 확인합니다. 상위 폴더 권한을 한 번 허용하면 나중에 추가한 하위 폴더도 같은 권한으로 읽습니다. |
 | `WeatherAccess.kt`, `WeatherLog.kt` | 날씨 인증키 파일과 위치 정보를 확인하고 워치로 보낸 날씨를 요약합니다. 앱 LOG에서 파일 읽기, 인증키 형식 검사, 기상청 조회와 워치 응답 결과를 확인할 수 있습니다. 인증키 원문은 표시하지 않습니다. |
+| `WeatherDistricts.kt`, `WeatherRegion.kt` | [전국 시군구 행정경계 자료](app/src/main/assets/third_party/WeatherDistricts.txt)를 이용해 도시명을 표시하고, 스마트폰 좌표를 기상청 5km 격자로 변환합니다. |
+| `WeatherMovement.kt` | BLE 연결 중 다른 앱이나 시스템이 제공한 위치로 격자 변경을 감지하고 30분마다 위치를 추가로 확인합니다. 첫 이동 후 자동 전송 간격은 최소 20분입니다. 워치의 직접 요청에는 이 제한을 적용하지 않습니다. |
 | `WeatherSync.kt`, `KmaClient.kt`, `KmaForecast.kt` | 기상청에서 관측값과 예보를 조회해 워치에 표시할 날씨 정보로 변환합니다. 워치 요청이나 예약된 갱신 시점에 맞춰 동기화합니다. |
 
 ## 워치 연결과 데이터

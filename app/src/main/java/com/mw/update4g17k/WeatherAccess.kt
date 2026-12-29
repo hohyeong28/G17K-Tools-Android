@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
+import android.os.Looper
+import androidx.core.location.LocationListenerCompat
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -64,9 +66,52 @@ internal fun Context.readWeatherKey(log: (String) -> Unit = {}): WeatherCredenti
     }
 }
 
+internal fun usableWeatherFix(ageMs: Long, watch: Boolean): Boolean =
+    ageMs in 0L..(if (watch) 120_000L else 10 * 60_000L)
+
 internal class WeatherLocation(private val context: Context) {
-    // No background location permission, no repeating updates, no stored location history.
-    private var last: Location? = null
+    // The passive listener runs on the main looper, one-shot fixes on the worker.
+    // Only the newest fix is kept in memory. No active repeating GPS requests.
+    private val districts by lazy { WeatherDistricts(context.assets.open("weather_sgg.bin")) }
+    @Volatile private var last: Location? = null
+    private var listener: LocationListenerCompat? = null
+
+    @SuppressLint("MissingPermission")
+    fun listen(onFix: (Pair<Int, Int>, Boolean) -> Unit): Boolean {
+        if (!allowed()) {
+            stopListening()
+            return false
+        }
+        if (listener != null) return true
+        val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+        val callback = object : LocationListenerCompat {
+            override fun onLocationChanged(location: Location) {
+                if (listener !== this || !usableWeatherFix(age(location), false)) return
+                val before = latestGrid()
+                if (!consider(location)) return
+                val grid = latestGrid() ?: return
+                onFix(grid, grid != before)
+            }
+        }
+        return try {
+            manager.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 30_000L, 0f,
+                callback, Looper.getMainLooper())
+            listener = callback
+            true
+        } catch (_: RuntimeException) {
+            // Some devices only allow passive updates with precise location.
+            false
+        }
+    }
+
+    fun stopListening() {
+        val callback = listener ?: return
+        listener = null
+        val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        runCatching { manager?.removeUpdates(callback) }
+    }
+
+    fun latestGrid(): Pair<Int, Int>? = last?.let { WeatherPoint(it.latitude, it.longitude).grid() }
     private var lastAttempt = -1L
 
     private fun allowed() = listOf(Manifest.permission.ACCESS_COARSE_LOCATION,
@@ -77,15 +122,18 @@ internal class WeatherLocation(private val context: Context) {
     private fun age(fix: Location): Long =
         (SystemClock.elapsedRealtimeNanos() - fix.elapsedRealtimeNanos) / 1_000_000
 
-    private fun consider(fix: Location?) {
+    @Synchronized private fun consider(fix: Location?): Boolean {
         if (fix == null || age(fix) !in 0L..12 * HOUR_MS ||
             (fix.hasAccuracy() && fix.accuracy > 10_000) ||
-            (fix.latitude == 0.0 && fix.longitude == 0.0)) return
-        if (last == null || fix.elapsedRealtimeNanos > last!!.elapsedRealtimeNanos) last = fix
+            (fix.latitude == 0.0 && fix.longitude == 0.0)) return false
+        if (fix.elapsedRealtimeNanos <= (last?.elapsedRealtimeNanos ?: -1L)) return false
+        last = Location(fix)
+        return true
     }
 
     @SuppressLint("MissingPermission")
-    fun point(failure: (String) -> Unit, visible: () -> Boolean): WeatherPoint? {
+    fun point(watch: Boolean, log: (String) -> Unit, failure: (String) -> Unit,
+              networkOnly: Boolean = false, canLocate: () -> Boolean): WeatherPoint? {
         if (!allowed()) {
             last = null
             failure("위치 권한 없음")
@@ -100,13 +148,15 @@ internal class WeatherLocation(private val context: Context) {
             consider(runCatching { manager.getLastKnownLocation(provider) }.getOrNull())
         }
         val now = SystemClock.elapsedRealtime()
-        if (visible() && (last == null || age(last!!) > 10 * 60_000L) &&
-            (lastAttempt < 0 || now - lastAttempt > 120_000)) {
-            lastAttempt = now
+        val prior = last
+        val stale = prior == null || age(prior) > 10 * 60_000L
+        if (watch) log("워치 요청 · 최신 위치 확인")
+        if (canLocate() && (watch || (stale && (lastAttempt < 0 || now - lastAttempt > 120_000)))) {
+            if (!networkOnly) lastAttempt = now
             val fine = ContextCompat.checkSelfPermission(context,
                 Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
             for (provider in listOf(network, gps)) {
-                if (!visible() || (provider == gps && !fine)) break
+                if (!canLocate() || (provider == gps && (networkOnly || !fine))) break
                 if (!runCatching { manager.isProviderEnabled(provider) }.getOrDefault(false)) continue
                 val signal = CancellationSignal()
                 val result = CountDownLatch(1)
@@ -122,12 +172,26 @@ internal class WeatherLocation(private val context: Context) {
                 } finally {
                     signal.cancel()
                 }
-                if (last?.let { age(it) in 0L..10 * 60_000L } == true) break
+                if (last?.let { age(it) in 0L..30_000 && (!it.hasAccuracy() || it.accuracy <= 1000) } == true) break
             }
         }
-        val fix = last?.takeIf { age(it) in 0L..12 * HOUR_MS }
-            ?: return null.also { failure("유효한 위치 미확보 · 12시간 이내 위치 필요") }
-        return WeatherPoint(fix.latitude, fix.longitude).takeIf { it.region() != null }
+        val fix = last
+        if (fix == null) {
+            failure("위치 미확보 · 앱에서 위치 권한과 위치 기능을 확인하세요")
+            return null
+        }
+        val elapsed = age(fix)
+        val accuracy = if (fix.hasAccuracy()) " · 정확도 약 ${fix.accuracy.toInt()}m" else ""
+        val source = if (fix === prior) "마지막 위치" else "갱신 위치"
+        log("$source · ${elapsed / 1000}초 전$accuracy")
+        if (!usableWeatherFix(elapsed, watch)) {
+            failure("최신 위치 미확보 · 이전 위치 날씨 전송 보류")
+            return null
+        }
+        val point = WeatherPoint(fix.latitude, fix.longitude)
+        val district = districts.name(point)
+        if (district == null) log("행정경계 밖 · 인근 예보 지역 확인")
+        return point.copy(district = district).takeIf { it.region() != null }
             ?: return null.also { failure("국내 날씨 지원 지역 밖") }
     }
 }

@@ -229,7 +229,9 @@ class UpdaterBleService : Service() {
     @Volatile
     private var explicitStopStatus: String? = null
 
+    @Volatile private var weatherLocationEnabled = false
     private val weather = WeatherSync(this, files,
+        locationService = { weatherLocationEnabled },
         ready = { !serviceDestroying && sessionConnected && hasBluetoothConnectPermission() && targetReady() },
         busy = {
             agpsPushPendingAfterPrerequisite || agpsPushScheduled || agpsTransferRunning ||
@@ -1005,17 +1007,24 @@ class UpdaterBleService : Service() {
     }
 
     private fun startConnectedDeviceForeground(status: String) {
-        val foregroundType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-        } else {
-            0
+        val notification = buildNotification(status)
+        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
+        // Promote only while the activity is visible. A boot/background start
+        // can still run BLE, without requesting always-on location permission.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasLocationPermission() &&
+            (weatherLocationEnabled || WeatherSync.visible)) {
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification,
+                    device or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                weatherLocationEnabled = true
+                return
+            } catch (_: SecurityException) {
+                Log.w(TAG, "Location foreground service unavailable, keeping BLE active")
+            }
         }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(status),
-            foregroundType
-        )
+        weatherLocationEnabled = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, device)
     }
 
     private fun sendAgpsPrerequisite() {
