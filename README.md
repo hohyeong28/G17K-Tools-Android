@@ -37,6 +37,19 @@ Kotlin 소스는 [app/src/main/java/com/mw/update4g17k](app/src/main/java/com/mw
 
 ## 워치 연결과 데이터
 
-- 스마트폰의 `Download/BnTDB/SERVER/`에 골프장 DB와 `latest.json`을 둡니다.
-- `Download/BnTDB/FIRMWARE/`에 펌웨어를 두고, UI 변경 시 UI 파일을 함께 둡니다. 워치 배터리가 50%를 초과해야 업데이트할 수 있습니다.
-- 날씨 기능은 `Download/BnTDB/WEATHER/weather.txt`에서 사용자 인증키를 읽습니다.
+스마트폰의 **내 파일 → 내장 저장공간 → Download**에 `BnTDB` 폴더를 만들고 그 안에 다음 세 폴더를 만듭니다.
+
+```text
+내장 저장공간
+└── Download
+    └── BnTDB
+        ├── SERVER
+        ├── FIRMWARE
+        └── WEATHER
+```
+
+앱이 폴더 접근 권한을 요청하면 **`BnTDB`**를 선택하고 **이 폴더 사용**을 누릅니다. 한 번 허용하면 세 폴더를 모두 읽을 수 있습니다.
+
+- `SERVER`에 골프장 DB와 `latest.json`을 둡니다.
+- `FIRMWARE`에 펌웨어를 두고, UI 변경 시 UI 파일도 함께 둡니다. 워치 배터리가 50%를 초과해야 업데이트할 수 있습니다.
+- `WEATHER`의 `weather.txt`에 기상청 인증키를 UTF-8로 저장합니다.
