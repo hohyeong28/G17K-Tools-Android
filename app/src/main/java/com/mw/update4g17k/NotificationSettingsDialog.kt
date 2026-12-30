@@ -96,7 +96,7 @@ internal class NotificationSettingsDialog(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(4), dp(20), 0)
             addView(TextView(activity).apply {
-                text = "선택한 알림의 발신자와 내용을 연결된 워치에 보냅니다. 연락처를 허용하면 번호로 이름을 찾습니다."
+                text = "선택한 알림의 발신자와 내용을 연결된 워치에 보냅니다. 연락처를 허용하면 전화 수신 시 주소록의 이름과 번호를 함께 표시할 수 있습니다."
                 textSize = 14f
                 setPadding(0, dp(4), 0, dp(8))
             })

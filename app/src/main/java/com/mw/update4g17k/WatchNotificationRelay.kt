@@ -9,6 +9,7 @@ import com.szabh.smable3.BleKeyFlag
 import com.szabh.smable3.component.BleConnector
 import com.szabh.smable3.entity.BleNotification
 import com.szabh.smable3.entity.BleNotificationSettings2
+import com.szabh.smable3.entity.BleNotification2
 import java.lang.ref.WeakReference
 
 /** Only UpdaterBleService owns the BLE connection. Never start it for an alert. */
@@ -123,6 +124,12 @@ internal class WatchNotificationRelay(
 
     private fun sendAlert(item: WatchAlert): Boolean {
         val category = if (item.call) BleNotification.CATEGORY_INCOMING_CALL else BleNotification.CATEGORY_MESSAGE
+        if (item.call && item.details && !item.endCall) {
+            val caller = BleNotification2(mCategory = category, mTime = item.time,
+                mPackage = item.app, mTitle = item.title.fitUtf8(31),
+                mPhone = item.phone, mContent = item.body)
+            return BleConnector.sendData(BleKey.NOTIFICATION2, BleKeyFlag.UPDATE, caller.toByteArray())
+        }
         val data = BleNotification(mCategory = category,
             mTime = if (item.endCall) System.currentTimeMillis() else item.time,
             mPackage = item.app, mTitle = item.title.fitUtf8(if (item.call) 24 else 31),

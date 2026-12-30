@@ -80,7 +80,9 @@ internal data class WatchAlert(
     val title: String,
     val body: String,
     val time: Long,
-    val expires: Long
+    val expires: Long,
+    val phone: String = "",
+    val details: Boolean = false
 ) {
     val call get() = app == WatchApps.PHONE
     val endCall get() = call && title.isEmpty()
@@ -135,8 +137,15 @@ internal class AlertOutbox {
             close = null
         }
         val incoming = calls.values.lastOrNull()
-        if (incoming != null && incoming.expires > now &&
-            (incoming.key != displayed?.key || incoming.title != displayed?.title)) return incoming
+        if (incoming != null && incoming.expires > now) {
+            val current = displayed
+            if (incoming.key != current?.key || incoming.title != current.title ||
+                incoming.phone != current.phone) return incoming
+            // Keep 0x0401 for legacy watches and BLE-only incoming/end events. The second
+            // write carries metadata only and uses the same timestamp as the original.
+            if (!current.details && current.phone.isNotEmpty() && current.title != current.phone)
+                return current.copy(details = true)
+        }
         while (messages.isNotEmpty() && messages.first.expires <= now) messages.removeFirst()
         return messages.peekFirst()
     }

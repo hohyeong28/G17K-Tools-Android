@@ -99,6 +99,18 @@ internal class WatchAlertReader(private val context: Context) {
     private fun tel(uri: String?): String = uri?.takeIf { it.startsWith("tel:") }
         ?.let { it.toUri().schemeSpecificPart }.orEmpty()
 
+    // Prefer an explicit tel: address over free-form notification text. Never
+    // choose one person arbitrarily from a multi-party notification.
+    @Suppress("DEPRECATION")
+    private fun peoplePhone(n: Notification): String {
+        val people = if (Build.VERSION.SDK_INT >= 28)
+            n.extras.getParcelableArrayList<android.app.Person>(Notification.EXTRA_PEOPLE_LIST)
+                .orEmpty().map { it.uri } else emptyList()
+        val legacy = n.extras.getStringArray(Notification.EXTRA_PEOPLE).orEmpty()
+        return (people + legacy).mapNotNull { CallerIdResolver.normalize(tel(it)) }
+            .distinct().singleOrNull().orEmpty()
+    }
+
     fun extract(sbn: StatusBarNotification, settings: AlertSettings, received: Long): WatchAlert? {
         val n = sbn.notification
         if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return null
@@ -120,11 +132,14 @@ internal class WatchAlertReader(private val context: Context) {
                 phone = tel(person?.uri)
             }
             if (name.isEmpty()) name = clean(extras.getCharSequence(Notification.EXTRA_TITLE))
-            if (phone.isEmpty()) phone = clean(extras.getCharSequence(Notification.EXTRA_TEXT))
-            val title = CallerIdResolver.display(name, phone, "발신자 정보 없음") {
-                CallerIdResolver.lookup(context, it)
+            if (CallerIdResolver.normalize(phone) == null) {
+                phone = CallerIdResolver.normalize(name) ?: runCatching { peoplePhone(n) }.getOrNull()
+                    ?.takeIf { it.isNotEmpty() } ?: clean(extras.getCharSequence(Notification.EXTRA_TEXT))
             }
-            return WatchAlert(sbn.key, WatchApps.PHONE, title, "전화 수신", posted, received + 15_000 - age)
+            val caller = CallerIdResolver.incoming(name, phone,
+                { CallerIdResolver.lookup(context, it) }, { CallerIdResolver.uniquePhone(context, it) })
+            return WatchAlert(sbn.key, WatchApps.PHONE, clean(caller.title), "전화 수신",
+                posted, received + 15_000 - age, phone = caller.phone)
         }
 
         if (!settings.messages || sbn.isOngoing || n.flags and Notification.FLAG_FOREGROUND_SERVICE != 0 ||

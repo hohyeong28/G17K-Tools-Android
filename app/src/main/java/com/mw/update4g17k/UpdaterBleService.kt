@@ -1387,13 +1387,6 @@ class UpdaterBleService : Service() {
     }
 
     private fun downloadAgnssFileBySocket(position: AgpsPosition, target: File) {
-        val credentials = java.util.Properties()
-        java.io.File(filesDir, "agnss.properties").inputStream().use { credentials.load(it) }
-        fun field(key: String) = credentials.getProperty(key)?.takeIf { value ->
-            value.isNotBlank() && value.none { it == ';' || it.isISOControl() }
-        } ?: throw IOException("Missing or invalid AGNSS configuration")
-        val user = field("user")
-        val password = field("pwd")
         Log.i(
             TAG,
             "$AGPS_LOG AGNSS socket download start host=$AGPS_SOCKET_HOST port=$AGPS_SOCKET_PORT " +
@@ -1408,7 +1401,8 @@ class UpdaterBleService : Service() {
             )
             socket.soTimeout = AGPS_DOWNLOAD_TIMEOUT_MS
 
-            val request = "user=$user;pwd=$password;" +
+            val request = "user=206459476@qq.com;" +
+                "pwd=smartwatch;" +
                 "cmd=full;" +
                 "lat=${position.latitude};" +
                 "lon=${position.longitude};" +
